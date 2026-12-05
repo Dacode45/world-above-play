@@ -104,6 +104,8 @@ jobs:
       SHELL_SHA: ${{ needs.check.outputs.shell }}
       HORIZON_SHA: ${{ needs.check.outputs.horizon }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      # A dispatch of another branch or a sha runs every step but publishes nothing.
+      PUBLISH: ${{ github.event_name != 'workflow_dispatch' || (inputs.shell_ref == 'master' && inputs.horizon_ref == 'main') }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -198,6 +200,7 @@ jobs:
           echo "site files=$(wc -l < _site/files.txt) bytes=$(du -sb _site | cut -f1) video bytes=$(stat -c %s _site/video.mp4)"
 
       - name: Keep this site for a later failure
+        if: env.PUBLISH == 'true'
         uses: actions/cache/save@v6
         with:
           path: _site
@@ -246,8 +249,12 @@ jobs:
         if: ${{ !cancelled() && (steps.site.outcome == 'success' || steps.keep.outcome == 'success') }}
         run: tar --dereference --hard-dereference -C _site -cf "$RUNNER_TEMP/artifact.tar" --exclude='.[^/]*' .
 
+      - name: Report what it would publish
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' && env.PUBLISH != 'true' }}
+        run: echo "publishes nothing; would publish files=$(wc -l < _site/files.txt) banner=$(jq -r 'if .ok then "none" else "red" end' _site/status.json)"
+
       - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' && env.PUBLISH == 'true' }}
         with:
           name: github-pages
           path: ${{ runner.temp }}/artifact.tar
@@ -256,7 +263,7 @@ jobs:
 
       - name: Deploy
         id: deploy
-        if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' && env.PUBLISH == 'true' }}
         uses: actions/deploy-pages@v5
 
       - name: Note the deployed heads
