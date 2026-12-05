@@ -99,7 +99,7 @@ jobs:
       id-token: write
     environment:
       name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+      url: ${{ steps.deploy.outputs.page_url || steps.deploy2.outputs.page_url }}
     env:
       SHELL_SHA: ${{ needs.check.outputs.shell }}
       HORIZON_SHA: ${{ needs.check.outputs.horizon }}
@@ -163,6 +163,13 @@ jobs:
       - name: Gate
         id: gate
         working-directory: world-above-3js
+        env:
+          # The guard's self-check replays Studio merges with git commit-tree in temporary clones, which
+          # needs a name. Nothing it makes leaves the runner.
+          GIT_AUTHOR_NAME: play site
+          GIT_AUTHOR_EMAIL: play-site@localhost
+          GIT_COMMITTER_NAME: play site
+          GIT_COMMITTER_EMAIL: play-site@localhost
         run: |
           status=0
           npm run gate > "$RUNNER_TEMP/gate.log" 2>&1 || status=$?
@@ -262,17 +269,27 @@ jobs:
           if-no-files-found: error
           overwrite: true # a re-run replaces the first attempt's artifact; deploy-pages refuses two
 
+      # Pages sometimes answers "Deployment failed, try again later" with no reason (2 of the first 6
+      # deploys); the same artifact deployed on a later try.
       - name: Deploy
         id: deploy
         if: ${{ !cancelled() && steps.pack.outcome == 'success' && env.PUBLISH == 'true' }}
+        continue-on-error: true
+        uses: actions/deploy-pages@v5
+      - name: Wait before the second try
+        if: ${{ !cancelled() && steps.deploy.outcome == 'failure' }}
+        run: sleep 60
+      - name: Deploy again
+        id: deploy2
+        if: ${{ !cancelled() && steps.deploy.outcome == 'failure' }}
         uses: actions/deploy-pages@v5
 
       - name: Note the deployed heads
-        if: ${{ !cancelled() && steps.deploy.outcome == 'success' }}
+        if: ${{ !cancelled() && (steps.deploy.outcome == 'success' || steps.deploy2.outcome == 'success') }}
         run: mkdir -p deployed && echo "$SHELL_SHA $HORIZON_SHA" > deployed/heads
 
       - uses: actions/cache/save@v6
-        if: ${{ !cancelled() && steps.deploy.outcome == 'success' }}
+        if: ${{ !cancelled() && (steps.deploy.outcome == 'success' || steps.deploy2.outcome == 'success') }}
         with:
           path: deployed
           key: deployed-${{ github.run_id }}-${{ github.run_attempt }}
