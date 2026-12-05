@@ -151,8 +151,8 @@ jobs:
         run: |
           status=0
           npm run gate > "$RUNNER_TEMP/gate.log" 2>&1 || status=$?
-          # GATE lines, and check:horizon's summary line for each part (a name, counts, ok or FAILED).
-          grep -E '^(GATE |CHECK (tsc|bridge tsc|host graph|foley|smoke) )' "$RUNNER_TEMP/gate.log" | tee "$RUNNER_TEMP/gate.lines" || true
+          # GATE lines, and check:horizon's summary line for each part: lower-case words, counts, ok or FAILED.
+          grep -E '^(GATE |CHECK [a-z][a-z _=0-9]* (ok|FAILED)$)' "$RUNNER_TEMP/gate.log" | tee "$RUNNER_TEMP/gate.lines" || true
           exit $status
 
       - name: Record the bot video
@@ -217,6 +217,7 @@ jobs:
             curl -fsS "$SITE/files.txt" -o _site/files.txt
             while read -r f; do curl -fsS --create-dirs -o "_site/$f" "$SITE/$f"; done < _site/files.txt
           fi
+          cp play/site/* _site/ # this repo's newest banner and video page
           lines=$(grep -h '^GATE FAIL' "$RUNNER_TEMP/gate.log" 2>/dev/null || true)
           jq --arg shell "$SHELL_SHA" --arg horizon "$HORIZON_SHA" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg run "$RUN_URL" --arg step "$step" --arg lines "$lines" \
             '.ok = false | .at = $at | .shell = $shell | .horizon = $horizon | .run = $run | .step = $step | .lines = ($lines | split("\n") | map(select(. != "")))' \
