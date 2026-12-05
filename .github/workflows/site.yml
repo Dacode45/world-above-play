@@ -1,6 +1,7 @@
 # Builds the public play site from the two private game repos and deploys it to GitHub Pages.
-# check: reads the heads of shell master and Horizon main. A scheduled run stops there when the last
-#   deploy already had both heads. The Actions cache holds that fact as the key deployed-<shell>-<horizon>:
+# check: reads the heads of shell master and Horizon main. A scheduled run, or a dispatch without force,
+#   stops there when the last deploy already had both heads. A push to this repo always builds.
+#   The Actions cache holds that fact as the key deployed-<shell>-<horizon>:
 #   Pages' CDN serves status.json up to 10 minutes stale and ignores query strings, so the poll cannot
 #   read it from the site.
 # build: runs the gate, records the course bot's video and deploys. When a step fails, it deploys the
@@ -20,6 +21,10 @@ on:
       horizon_ref:
         description: Horizon branch or full commit sha to build
         default: main
+      force:
+        description: Build even when the last deploy had both heads
+        type: boolean
+        default: false
   push:
     branches: [main]
 
@@ -66,10 +71,9 @@ jobs:
           echo "horizon $HORIZON_REF $horizon"
           [[ -n $shell && -n $horizon ]]
           { echo "shell=$shell"; echo "horizon=$horizon"; } >> "$GITHUB_OUTPUT"
-      # Only a scheduled run can stop early. A push or a dispatch always builds.
       - name: Look up the last deploy
         id: last
-        if: github.event_name == 'schedule'
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.force)
         uses: actions/cache/restore@v6
         with:
           path: deployed
