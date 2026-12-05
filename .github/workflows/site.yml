@@ -260,6 +260,7 @@ jobs:
           path: ${{ runner.temp }}/artifact.tar
           retention-days: 1
           if-no-files-found: error
+          overwrite: true # a re-run replaces the first attempt's artifact; deploy-pages refuses two
 
       - name: Deploy
         id: deploy
