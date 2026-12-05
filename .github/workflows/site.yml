@@ -1,0 +1,218 @@
+# Builds the public play site from the two private game repos and deploys it to GitHub Pages.
+# check: reads the heads of shell master and Horizon main, and the live status.json. A scheduled run
+#   stops there when the last deploy already has both heads.
+# build: runs the gate, records the course bot's video and deploys. When a step fails, it deploys the
+#   last good site again with a new status.json, and site.js shows a red banner on both pages.
+# The sources are private. Logs print only commit hashes, GATE and VIDEO lines, step names and counts.
+# Each tool's own output goes to a file in $RUNNER_TEMP, and no step uploads those files.
+name: site
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+    inputs:
+      shell_ref:
+        description: Shell branch or full commit sha to build
+        default: master
+      horizon_ref:
+        description: Horizon branch or full commit sha to build
+        default: main
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: site
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  SITE: https://dacode45.github.io/world-above-play
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.heads.outputs.build }}
+      shell: ${{ steps.heads.outputs.shell }}
+      horizon: ${{ steps.heads.outputs.horizon }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Read the heads
+        id: heads
+        env:
+          SHELL_DEPLOY_KEY: ${{ secrets.SHELL_DEPLOY_KEY }}
+          HORIZON_DEPLOY_KEY: ${{ secrets.HORIZON_DEPLOY_KEY }}
+          SHELL_REF: ${{ inputs.shell_ref || 'master' }}
+          HORIZON_REF: ${{ inputs.horizon_ref || 'main' }}
+        run: |
+          bash keys.sh
+          # A full sha stays as it is; a branch name becomes its head.
+          sha_of() { if [[ $2 =~ ^[0-9a-f]{40}$ ]]; then echo "$2"; else git ls-remote "$1" "refs/heads/$2" | cut -f1; fi; }
+          shell=$(sha_of shell-repo:Dacode45/world-above-3js.git "$SHELL_REF")
+          horizon=$(sha_of horizon-repo:Dacode45/world-above-horizon.git "$HORIZON_REF")
+          rm -rf ~/.ssh
+          last=$(curl -fsS "$SITE/status.json?run=$GITHUB_RUN_ID" | jq -r '"\(.shell) \(.horizon)"' || echo none)
+          build=true
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$last" = "$shell $horizon" ]; then build=false; fi
+          echo "shell $SHELL_REF $shell"
+          echo "horizon $HORIZON_REF $horizon"
+          echo "last deploy $last"
+          echo "build=$build"
+          [[ -n $shell && -n $horizon ]]
+          { echo "shell=$shell"; echo "horizon=$horizon"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    env:
+      SHELL_SHA: ${{ needs.check.outputs.shell }}
+      HORIZON_SHA: ${{ needs.check.outputs.horizon }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: play
+          persist-credentials: false
+
+      - name: Fetch the sources
+        id: fetch
+        env:
+          SHELL_DEPLOY_KEY: ${{ secrets.SHELL_DEPLOY_KEY }}
+          HORIZON_DEPLOY_KEY: ${{ secrets.HORIZON_DEPLOY_KEY }}
+          GIT_LFS_SKIP_SMUDGE: '1'
+        run: |
+          bash play/keys.sh
+          git init -q world-above-3js
+          git -C world-above-3js fetch -q --depth 1 shell-repo:Dacode45/world-above-3js.git "$SHELL_SHA"
+          git -C world-above-3js checkout -q FETCH_HEAD
+          # All of Horizon's history: the gate's guard self-check replays old Studio commits.
+          git clone -q --no-checkout horizon-repo:Dacode45/world-above-horizon.git world-above-horizon
+          git -C world-above-horizon checkout -q "$HORIZON_SHA"
+          echo "shell $(git -C world-above-3js rev-parse HEAD) files=$(git -C world-above-3js ls-files | wc -l)"
+          echo "horizon $(git -C world-above-horizon rev-parse HEAD) files=$(git -C world-above-horizon ls-files | wc -l)"
+
+      # LFS downloads count against the owner's monthly quota, so keep the objects between runs.
+      - name: Restore the LFS objects
+        uses: actions/cache@v6
+        with:
+          path: world-above-horizon/.git/lfs/objects
+          key: lfs-${{ github.run_id }}
+          restore-keys: lfs-
+
+      - name: Pull the graphics
+        id: lfs
+        working-directory: world-above-horizon
+        run: |
+          # Only the folders the page loads (the shell's scripts/horizon-scope.mjs), and each old
+          # space.hstf, which the guard self-check reads from the LFS store.
+          include=$(node -e "import('$GITHUB_WORKSPACE/world-above-3js/scripts/horizon-scope.mjs').then((m) => console.log([...m.OUR_GRAPHICS, ...m.OUR_SCENES].join(',')))")
+          git lfs pull -I "$include" > "$RUNNER_TEMP/lfs.log" 2>&1
+          git lfs fetch -I space.hstf origin $(git log --format=%H -- space.hstf) >> "$RUNNER_TEMP/lfs.log" 2>&1
+          rm -rf ~/.ssh
+          echo "lfs files=$(git lfs ls-files -I "$include" | wc -l) objects in store=$(find .git/lfs/objects -type f | wc -l)"
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+
+      - name: npm ci
+        id: npm
+        working-directory: world-above-3js
+        run: |
+          npm ci > "$RUNNER_TEMP/npm.log" 2>&1
+          echo "packages=$(ls node_modules | wc -l)"
+
+      - name: Gate
+        id: gate
+        working-directory: world-above-3js
+        run: |
+          status=0
+          npm run gate > "$RUNNER_TEMP/gate.log" 2>&1 || status=$?
+          grep '^GATE ' "$RUNNER_TEMP/gate.log" | tee "$RUNNER_TEMP/gate.lines" || true
+          exit $status
+
+      - name: Record the bot video
+        id: record
+        working-directory: world-above-3js
+        run: |
+          command -v ffmpeg > /dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg; } > "$RUNNER_TEMP/apt.log" 2>&1
+          status=0
+          CHROME=$(command -v google-chrome) FFMPEG=ffmpeg node scripts/record-bot-run.mjs --out "$RUNNER_TEMP/video.mp4" > "$RUNNER_TEMP/video.log" 2>&1 || status=$?
+          grep -E '^VIDEO (run|frames)' "$RUNNER_TEMP/video.log" | tee "$RUNNER_TEMP/video.lines" || true
+          exit $status
+
+      - name: Assemble the site
+        id: site
+        run: |
+          cp -r world-above-3js/dist _site
+          cp "$RUNNER_TEMP/video.mp4" _site/video.mp4
+          cp play/site/* _site/
+          sed -i 's#</head>#<script src="./site.js" defer></script></head>#' _site/index.html
+          grep -q 'src="./site.js"' _site/index.html
+          now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          probe=$(grep -m1 '^CORE_PROBE ' "$RUNNER_TEMP/gate.log" || true)
+          jq -n --arg shell "$SHELL_SHA" --arg horizon "$HORIZON_SHA" --arg at "$now" --arg run "$RUN_URL" --arg probe "$probe" \
+            --rawfile gate "$RUNNER_TEMP/gate.lines" --rawfile video "$RUNNER_TEMP/video.lines" \
+            '($gate | split("\n") | map(select(. != ""))) as $gate | ($video | split("\n") | map(select(. != ""))) as $video
+             | {ok: true, at: $at, shell: $shell, horizon: $horizon, run: $run,
+                good: {shell: $shell, horizon: $horizon, built: $at, run: $run, gate: $gate, probe: $probe, video: $video}}' > _site/status.json
+          (cd _site && find . -type f | sed 's#^\./##' | grep -vxE 'status.json|files.txt' | sort > files.txt)
+          bash play/leaks.sh _site
+          echo "site files=$(wc -l < _site/files.txt) bytes=$(du -sb _site | cut -f1) video bytes=$(stat -c %s _site/video.mp4)"
+
+      # A failed step leaves the last good site up: fetch it from the live site, with a new status.json.
+      - name: Keep the last good site
+        id: keep
+        if: failure()
+        env:
+          OUTCOMES: fetch=${{ steps.fetch.outcome }} graphics=${{ steps.lfs.outcome }} npm-ci=${{ steps.npm.outcome }} gate=${{ steps.gate.outcome }} video=${{ steps.record.outcome }} site=${{ steps.site.outcome }}
+        run: |
+          step=$(tr ' ' '\n' <<< "$OUTCOMES" | grep -m1 '=failure$' | cut -d= -f1 || true)
+          step=${step:-setup}
+          rm -rf _site && mkdir _site
+          curl -fsS "$SITE/status.json?run=$GITHUB_RUN_ID" -o _site/status.json
+          curl -fsS "$SITE/files.txt?run=$GITHUB_RUN_ID" -o _site/files.txt
+          while read -r f; do curl -fsS --create-dirs -o "_site/$f" "$SITE/$f?run=$GITHUB_RUN_ID"; done < _site/files.txt
+          lines=$(grep -h '^GATE FAIL' "$RUNNER_TEMP/gate.log" 2>/dev/null || true)
+          jq --arg shell "$SHELL_SHA" --arg horizon "$HORIZON_SHA" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg run "$RUN_URL" --arg step "$step" --arg lines "$lines" \
+            '.ok = false | .at = $at | .shell = $shell | .horizon = $horizon | .run = $run | .step = $step | .lines = ($lines | split("\n") | map(select(. != "")))' \
+            _site/status.json > "$RUNNER_TEMP/status.json"
+          mv "$RUNNER_TEMP/status.json" _site/status.json
+          bash play/leaks.sh _site
+          echo "failed step: $step; kept the last good site, files=$(wc -l < _site/files.txt)"
+
+      # The tar that actions/upload-pages-artifact runs lists every file in the log, so pack it quietly here.
+      - name: Pack the site
+        id: pack
+        if: ${{ !cancelled() && (steps.site.outcome == 'success' || steps.keep.outcome == 'success') }}
+        run: tar --dereference --hard-dereference -C _site -cf "$RUNNER_TEMP/artifact.tar" --exclude='.[^/]*' .
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
+        with:
+          name: github-pages
+          path: ${{ runner.temp }}/artifact.tar
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Deploy
+        id: deploy
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
+        uses: actions/deploy-pages@v5

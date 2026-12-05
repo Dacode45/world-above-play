@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>The World Above: the course bot's run</title>
+<style>
+  body { margin: 0; background: #111; color: #eee; font: 14px/1.5 system-ui, sans-serif; }
+  main { max-width: 900px; margin: 0 auto; padding: 12px; }
+  a { color: #8cf; }
+  video { display: block; width: 100%; aspect-ratio: 844 / 390; background: #000; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 ui-monospace, monospace; }
+</style>
+<script src="./site.js" defer></script>
+</head>
+<body>
+<main>
+  <p><a href="./">Play the game</a></p>
+  <p>The course bot plays the whole course on the build below. The page clock steps 1/30 s per frame, so the video is smooth on any machine.</p>
+  <video id="video" controls playsinline muted preload="metadata"></video>
+  <pre id="info">Loading the build status...</pre>
+</main>
+<script>
+  fetch('status.json', { cache: 'no-store' })
+    .then((r) => r.json())
+    .then((s) => {
+      const g = s.good;
+      document.getElementById('video').src = `video.mp4?v=${encodeURIComponent(g.built)}`;
+      document.getElementById('info').textContent = [
+        `Shell (world-above-3js): ${g.shell}`,
+        `Horizon (world-above-horizon): ${g.horizon}`,
+        `Built: ${g.built}`,
+        '',
+        ...g.gate,
+        '',
+        g.probe,
+        ...g.video,
+      ].join('\n');
+    })
+    .catch((e) => (document.getElementById('info').textContent = `No build status: ${e}`));
+</script>
+</body>
+</html>
