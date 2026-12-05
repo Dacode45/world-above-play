@@ -1,9 +1,8 @@
 # Builds the public play site from the two private game repos and deploys it to GitHub Pages.
 # check: reads the heads of shell master and Horizon main. A scheduled run, or a dispatch without force,
 #   stops there when the last deploy already had both heads. A push to this repo always builds.
-#   The Actions cache holds that fact as the key deployed-<shell>-<horizon>:
-#   Pages' CDN serves status.json up to 10 minutes stale and ignores query strings, so the poll cannot
-#   read it from the site.
+#   The newest Actions cache named deployed-<run> holds the heads of the live site. Pages' CDN serves
+#   status.json up to 10 minutes stale and ignores query strings, so the poll cannot read it from the site.
 # build: runs the gate, records the course bot's video and deploys. When a step fails, it deploys the
 #   last good site again with a new status.json, and site.js shows a red banner on both pages.
 # The sources are private. Logs print only commit hashes, GATE and VIDEO lines, step names and counts.
@@ -46,7 +45,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      build: ${{ steps.last.outputs.cache-hit != 'true' }}
+      build: ${{ steps.compare.outputs.build }}
       shell: ${{ steps.heads.outputs.shell }}
       horizon: ${{ steps.heads.outputs.horizon }}
     steps:
@@ -71,14 +70,24 @@ jobs:
           echo "horizon $HORIZON_REF $horizon"
           [[ -n $shell && -n $horizon ]]
           { echo "shell=$shell"; echo "horizon=$horizon"; } >> "$GITHUB_OUTPUT"
-      - name: Look up the last deploy
-        id: last
+      - name: Read the last deploy
         if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.force)
         uses: actions/cache/restore@v6
         with:
           path: deployed
-          key: deployed-${{ steps.heads.outputs.shell }}-${{ steps.heads.outputs.horizon }}
-          lookup-only: true
+          key: deployed-none
+          restore-keys: deployed-
+      - name: Compare
+        id: compare
+        env:
+          HEADS: ${{ steps.heads.outputs.shell }} ${{ steps.heads.outputs.horizon }}
+        run: |
+          last=$(cat deployed/heads 2> /dev/null || echo none)
+          build=true
+          [ "$last" = "$HEADS" ] && build=false
+          echo "last deploy $last"
+          echo "build=$build"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
 
   build:
     needs: check
@@ -192,15 +201,19 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: _site
-          key: site-${{ github.run_id }}
+          key: site-${{ github.run_id }}-${{ github.run_attempt }}
 
       # A failed step leaves the last good site up, with a new status.json: the newest site- cache, or the
-      # live site when the cache has none (Actions drops a cache after 7 days unused).
+      # live site when the cache has none (Actions drops a cache after 7 days unused). A cache belongs to
+      # its path, so the restore uses _site too.
+      - name: Clear the failed site
+        if: failure()
+        run: rm -rf _site
       - name: Restore the last good site
         if: failure()
         uses: actions/cache/restore@v6
         with:
-          path: last-site
+          path: _site
           key: site-none
           restore-keys: site-
 
@@ -212,11 +225,8 @@ jobs:
         run: |
           step=$(tr ' ' '\n' <<< "$OUTCOMES" | grep -m1 '=failure$' | cut -d= -f1 || true)
           step=${step:-setup}
-          rm -rf _site
-          if [ -d last-site ]; then
-            mv last-site _site
-          else
-            mkdir _site
+          if [ ! -f _site/files.txt ]; then
+            rm -rf _site && mkdir _site
             curl -fsS "$SITE/status.json" -o _site/status.json
             curl -fsS "$SITE/files.txt" -o _site/files.txt
             while read -r f; do curl -fsS --create-dirs -o "_site/$f" "$SITE/$f"; done < _site/files.txt
@@ -257,4 +267,4 @@ jobs:
         if: ${{ !cancelled() && steps.deploy.outcome == 'success' }}
         with:
           path: deployed
-          key: deployed-${{ env.SHELL_SHA }}-${{ env.HORIZON_SHA }}
+          key: deployed-${{ github.run_id }}-${{ github.run_attempt }}
