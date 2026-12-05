@@ -145,7 +145,8 @@ jobs:
         run: |
           status=0
           npm run gate > "$RUNNER_TEMP/gate.log" 2>&1 || status=$?
-          grep '^GATE ' "$RUNNER_TEMP/gate.log" | tee "$RUNNER_TEMP/gate.lines" || true
+          # GATE lines, and check:horizon's summary line for each part (a name, counts, ok or FAILED).
+          grep -E '^(GATE |CHECK (tsc|bridge tsc|host graph|foley|smoke) )' "$RUNNER_TEMP/gate.log" | tee "$RUNNER_TEMP/gate.lines" || true
           exit $status
 
       - name: Record the bot video
