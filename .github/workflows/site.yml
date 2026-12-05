@@ -1,6 +1,8 @@
 # Builds the public play site from the two private game repos and deploys it to GitHub Pages.
-# check: reads the heads of shell master and Horizon main, and the live status.json. A scheduled run
-#   stops there when the last deploy already has both heads.
+# check: reads the heads of shell master and Horizon main. A scheduled run stops there when the last
+#   deploy already had both heads. The Actions cache holds that fact as the key deployed-<shell>-<horizon>:
+#   Pages' CDN serves status.json up to 10 minutes stale and ignores query strings, so the poll cannot
+#   read it from the site.
 # build: runs the gate, records the course bot's video and deploys. When a step fails, it deploys the
 #   last good site again with a new status.json, and site.js shows a red banner on both pages.
 # The sources are private. Logs print only commit hashes, GATE and VIDEO lines, step names and counts.
@@ -39,7 +41,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      build: ${{ steps.heads.outputs.build }}
+      build: ${{ steps.last.outputs.cache-hit != 'true' }}
       shell: ${{ steps.heads.outputs.shell }}
       horizon: ${{ steps.heads.outputs.horizon }}
     steps:
@@ -60,15 +62,19 @@ jobs:
           shell=$(sha_of shell-repo:Dacode45/world-above-3js.git "$SHELL_REF")
           horizon=$(sha_of horizon-repo:Dacode45/world-above-horizon.git "$HORIZON_REF")
           rm -rf ~/.ssh
-          last=$(curl -fsS "$SITE/status.json?run=$GITHUB_RUN_ID" | jq -r '"\(.shell) \(.horizon)"' || echo none)
-          build=true
-          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$last" = "$shell $horizon" ]; then build=false; fi
           echo "shell $SHELL_REF $shell"
           echo "horizon $HORIZON_REF $horizon"
-          echo "last deploy $last"
-          echo "build=$build"
           [[ -n $shell && -n $horizon ]]
-          { echo "shell=$shell"; echo "horizon=$horizon"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
+          { echo "shell=$shell"; echo "horizon=$horizon"; } >> "$GITHUB_OUTPUT"
+      # Only a scheduled run can stop early. A push or a dispatch always builds.
+      - name: Look up the last deploy
+        id: last
+        if: github.event_name == 'schedule'
+        uses: actions/cache/restore@v6
+        with:
+          path: deployed
+          key: deployed-${{ steps.heads.outputs.shell }}-${{ steps.heads.outputs.horizon }}
+          lookup-only: true
 
   build:
     needs: check
@@ -178,7 +184,22 @@ jobs:
           bash play/leaks.sh _site
           echo "site files=$(wc -l < _site/files.txt) bytes=$(du -sb _site | cut -f1) video bytes=$(stat -c %s _site/video.mp4)"
 
-      # A failed step leaves the last good site up: fetch it from the live site, with a new status.json.
+      - name: Keep this site for a later failure
+        uses: actions/cache/save@v6
+        with:
+          path: _site
+          key: site-${{ github.run_id }}
+
+      # A failed step leaves the last good site up, with a new status.json: the newest site- cache, or the
+      # live site when the cache has none (Actions drops a cache after 7 days unused).
+      - name: Restore the last good site
+        if: failure()
+        uses: actions/cache/restore@v6
+        with:
+          path: last-site
+          key: site-none
+          restore-keys: site-
+
       - name: Keep the last good site
         id: keep
         if: failure()
@@ -187,10 +208,15 @@ jobs:
         run: |
           step=$(tr ' ' '\n' <<< "$OUTCOMES" | grep -m1 '=failure$' | cut -d= -f1 || true)
           step=${step:-setup}
-          rm -rf _site && mkdir _site
-          curl -fsS "$SITE/status.json?run=$GITHUB_RUN_ID" -o _site/status.json
-          curl -fsS "$SITE/files.txt?run=$GITHUB_RUN_ID" -o _site/files.txt
-          while read -r f; do curl -fsS --create-dirs -o "_site/$f" "$SITE/$f?run=$GITHUB_RUN_ID"; done < _site/files.txt
+          rm -rf _site
+          if [ -d last-site ]; then
+            mv last-site _site
+          else
+            mkdir _site
+            curl -fsS "$SITE/status.json" -o _site/status.json
+            curl -fsS "$SITE/files.txt" -o _site/files.txt
+            while read -r f; do curl -fsS --create-dirs -o "_site/$f" "$SITE/$f"; done < _site/files.txt
+          fi
           lines=$(grep -h '^GATE FAIL' "$RUNNER_TEMP/gate.log" 2>/dev/null || true)
           jq --arg shell "$SHELL_SHA" --arg horizon "$HORIZON_SHA" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg run "$RUN_URL" --arg step "$step" --arg lines "$lines" \
             '.ok = false | .at = $at | .shell = $shell | .horizon = $horizon | .run = $run | .step = $step | .lines = ($lines | split("\n") | map(select(. != "")))' \
@@ -217,3 +243,13 @@ jobs:
         id: deploy
         if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
         uses: actions/deploy-pages@v5
+
+      - name: Note the deployed heads
+        if: ${{ !cancelled() && steps.deploy.outcome == 'success' }}
+        run: mkdir -p deployed && echo "$SHELL_SHA $HORIZON_SHA" > deployed/heads
+
+      - uses: actions/cache/save@v6
+        if: ${{ !cancelled() && steps.deploy.outcome == 'success' }}
+        with:
+          path: deployed
+          key: deployed-${{ env.SHELL_SHA }}-${{ env.HORIZON_SHA }}
