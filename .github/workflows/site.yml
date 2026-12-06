@@ -3,8 +3,11 @@
 #   stops there when the last deploy already had both heads. A push to this repo always builds.
 #   The newest Actions cache named deployed-<run> holds the heads of the live site. Pages' CDN serves
 #   status.json up to 10 minutes stale and ignores query strings, so the poll cannot read it from the site.
+#   The schedule is only a backstop: GitHub runs it late or not at all. The shell repo's land and
+#   guard --apply dispatch this workflow, and its npm run site says whether the live site is behind.
 # build: runs the gate, records the course bot's video and deploys. When a step fails, it deploys the
 #   last good site again with a new status.json, and site.js shows a red banner on both pages.
+#   The run fails unless the live status.json then equals the one it deployed; only then does it note the heads.
 # The sources are private. Logs print only commit hashes, GATE and VIDEO lines, step names and counts.
 # Each tool's own output goes to a file in $RUNNER_TEMP, and no step uploads those files.
 name: site
@@ -99,7 +102,7 @@ jobs:
       id-token: write
     environment:
       name: github-pages
-      url: ${{ steps.deploy.outputs.page_url || steps.deploy2.outputs.page_url }}
+      url: ${{ steps.deploy.outputs.page_url }}
     env:
       SHELL_SHA: ${{ needs.check.outputs.shell }}
       HORIZON_SHA: ${{ needs.check.outputs.horizon }}
@@ -261,35 +264,64 @@ jobs:
         run: echo "publishes nothing; would publish files=$(wc -l < _site/files.txt) banner=$(jq -r 'if .ok then "none" else "red" end' _site/status.json)"
 
       - uses: actions/upload-artifact@v7
+        id: upload
         if: ${{ !cancelled() && steps.pack.outcome == 'success' && env.PUBLISH == 'true' }}
         with:
           name: github-pages
           path: ${{ runner.temp }}/artifact.tar
           retention-days: 1
           if-no-files-found: error
-          overwrite: true # a re-run replaces the first attempt's artifact; deploy-pages refuses two
+          overwrite: true # a re-run replaces the first attempt's artifact
 
-      # Pages sometimes answers "Deployment failed, try again later" with no reason (2 of the first 6
-      # deploys); the same artifact deployed on a later try.
+      # actions/deploy-pages names each Pages deployment after this repo's commit, which every run at one
+      # commit shares. Its status check then read an older run's success while the new site never went
+      # live (run 47600386490). So each try here gets a version of its own. Pages sometimes answers
+      # "deployment_failed" with no reason (2 of the first 6 deploys); the same artifact deployed on a later try.
       - name: Deploy
         id: deploy
         if: ${{ !cancelled() && steps.pack.outcome == 'success' && env.PUBLISH == 'true' }}
-        continue-on-error: true
-        uses: actions/deploy-pages@v5
-      - name: Wait before the second try
-        if: ${{ !cancelled() && steps.deploy.outcome == 'failure' }}
-        run: sleep 60
-      - name: Deploy again
-        id: deploy2
-        if: ${{ !cancelled() && steps.deploy.outcome == 'failure' }}
-        uses: actions/deploy-pages@v5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ steps.upload.outputs.artifact-id }}
+        run: |
+          for try in 1 2; do
+            [ $try = 1 ] || sleep 60
+            oidc=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -r .value)
+            echo "::add-mask::$oidc"
+            version=$(echo "$GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT $try" | sha1sum | cut -c1-40)
+            id=$(gh api "repos/$GITHUB_REPOSITORY/pages/deployments" -F artifact_id="$ARTIFACT" -f pages_build_version="$version" -f oidc_token="$oidc" --jq .id) || continue
+            echo "try $try: Pages deployment $id"
+            for i in $(seq 120); do
+              sleep 5
+              status=$(gh api "repos/$GITHUB_REPOSITORY/pages/deployments/$id" --jq .status) || status=unknown
+              case $status in
+                succeed) echo "page_url=$SITE/" >> "$GITHUB_OUTPUT"; echo "Pages reported success"; exit 0 ;;
+                deployment_failed | deployment_content_failed | deployment_cancelled | deployment_lost) break ;;
+              esac
+            done
+            echo "try $try: $status"
+          done
+          exit 1
+
+      # Pages has reported success for a site it never served, so read the live status.json. The CDN ignores
+      # query strings and keeps a copy up to 10 minutes, so wait up to 12.
+      - name: Check the live site
+        id: live
+        if: ${{ !cancelled() && steps.deploy.outcome == 'success' }}
+        run: |
+          for i in $(seq 24); do
+            curl -fsS --max-time 20 "$SITE/status.json" -o "$RUNNER_TEMP/live.json" && cmp -s "$RUNNER_TEMP/live.json" _site/status.json && { echo "the live site has this run's status.json: shell ${SHELL_SHA::7} horizon ${HORIZON_SHA::7}"; exit 0; }
+            sleep 30
+          done
+          echo "::error::the live site does not serve this run's build. Live status.json: $(jq -r '"shell \(.shell[0:7]) horizon \(.horizon[0:7]) at \(.at)"' "$RUNNER_TEMP/live.json"). This run: shell ${SHELL_SHA::7} horizon ${HORIZON_SHA::7}"
+          exit 1
 
       - name: Note the deployed heads
-        if: ${{ !cancelled() && (steps.deploy.outcome == 'success' || steps.deploy2.outcome == 'success') }}
+        if: ${{ !cancelled() && steps.live.outcome == 'success' }}
         run: mkdir -p deployed && echo "$SHELL_SHA $HORIZON_SHA" > deployed/heads
 
       - uses: actions/cache/save@v6
-        if: ${{ !cancelled() && (steps.deploy.outcome == 'success' || steps.deploy2.outcome == 'success') }}
+        if: ${{ !cancelled() && steps.live.outcome == 'success' }}
         with:
           path: deployed
           key: deployed-${{ github.run_id }}-${{ github.run_attempt }}
