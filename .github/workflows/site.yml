@@ -47,10 +47,13 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: write # the deploy versions below; the build job, which runs npm packages, gets none
     outputs:
       build: ${{ steps.compare.outputs.build }}
       shell: ${{ steps.heads.outputs.shell }}
       horizon: ${{ steps.heads.outputs.horizon }}
+      versions: ${{ steps.versions.outputs.versions }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -91,6 +94,19 @@ jobs:
           echo "last deploy $last"
           echo "build=$build"
           echo "build=$build" >> "$GITHUB_OUTPUT"
+      # Pages takes only a commit of this repo as a deployment's version, and finds the deployment by it.
+      # Every run at one commit used to share it, so its status check could read an older run's success
+      # (run 47600386490). Each deploy try gets its own commit, which no branch holds.
+      # shortcut: a re-run of the build job alone reuses them; the build's live check still fails loudly.
+      - name: Make the deploy versions
+        id: versions
+        if: steps.compare.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tree=$(git rev-parse "$GITHUB_SHA^{tree}")
+          versions=$(for try in 1 2; do gh api "repos/$GITHUB_REPOSITORY/git/commits" -f message="site run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT, deploy try $try" -f tree="$tree" -f "parents[]=$GITHUB_SHA" --jq .sha; done | paste -sd ' ')
+          echo "versions=$versions" | tee -a "$GITHUB_OUTPUT"
 
   build:
     needs: check
@@ -273,22 +289,22 @@ jobs:
           if-no-files-found: error
           overwrite: true # a re-run replaces the first attempt's artifact
 
-      # actions/deploy-pages names each Pages deployment after this repo's commit, which every run at one
-      # commit shares. Its status check then read an older run's success while the new site never went
-      # live (run 47600386490). So each try here gets a version of its own. Pages sometimes answers
-      # "deployment_failed" with no reason (2 of the first 6 deploys); the same artifact deployed on a later try.
+      # actions/deploy-pages uses this repo's commit as the version, so each try here uses one of the check
+      # job's versions instead. Pages sometimes answers "deployment_failed" with no reason (2 of the first 6
+      # deploys); the same artifact deployed on a later try.
       - name: Deploy
         id: deploy
         if: ${{ !cancelled() && steps.pack.outcome == 'success' && env.PUBLISH == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT: ${{ steps.upload.outputs.artifact-id }}
+          VERSIONS: ${{ needs.check.outputs.versions }}
         run: |
           for try in 1 2; do
             [ $try = 1 ] || sleep 60
             oidc=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -r .value)
             echo "::add-mask::$oidc"
-            version=$(echo "$GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT $try" | sha1sum | cut -c1-40)
+            version=$(cut -d' ' -f$try <<< "$VERSIONS")
             id=$(gh api "repos/$GITHUB_REPOSITORY/pages/deployments" -F artifact_id="$ARTIFACT" -f pages_build_version="$version" -f oidc_token="$oidc" --jq .id) || continue
             echo "try $try: Pages deployment $id"
             for i in $(seq 120); do
