@@ -7,10 +7,10 @@
 #   guard --apply dispatch this workflow, and its npm run site says whether the live site is behind.
 # build: runs the gate and builds the page. When a step fails, it keeps the last good page with a new
 #   status.json, and site.js shows a red banner on both pages. A newer run's build cancels it.
-# video: records the course bot's run on that page. It takes 35 to 60 minutes (SwiftShader, about 0.5 s a
-#   frame), so the page deploys without it. A newer run's video waits for it, so every video finishes.
-# deploy-page and deploy-video (deploy.yml): deploy the newest page with the newest video, one at a time.
-#   Each fails unless the live status.json then equals the one it deployed; only then does it note the heads.
+# deploy-page (deploy.yml): deploys the newest page with the newest video. It fails unless the live
+#   status.json then equals the one it deployed; only then does it note the heads. This run ends here.
+# start-video: starts video.yml, which records the course bot's run on that page (35 to 60 minutes) and
+#   deploys again with it. Its run is apart from this one, so this run's result says whether the page is live.
 # The sources are private. Logs print only commit hashes, GATE and VIDEO lines, step names and counts.
 # Each tool's own output goes to a file in $RUNNER_TEMP, and no step uploads those files.
 name: site
@@ -273,94 +273,23 @@ jobs:
       part: page
       versions: ${{ needs.check.outputs.page_versions }}
 
-  video:
+  # The video takes up to an hour, so it runs in video.yml: this run ends when the page is live, and a newer
+  # land never cancels a video.
+  start-video:
     needs: [check, build]
     if: needs.build.result == 'success'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90 # a bot that never finishes films --max-secs 240 of play: about 62 minutes
-    concurrency:
-      group: site-video-${{ needs.check.outputs.publish }}
-      cancel-in-progress: false # a newer video that waits replaces an older one that waits
-    outputs:
-      recorded: ${{ steps.record.outcome == 'success' }}
-    env:
-      SHELL_SHA: ${{ needs.check.outputs.shell }}
-      HORIZON_SHA: ${{ needs.check.outputs.horizon }}
-      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-      PUBLISH: ${{ needs.check.outputs.publish }}
-    steps:
-      - name: Look for a video of these heads
-        id: have
-        if: env.PUBLISH == 'true'
-        uses: actions/cache/restore@v6
-        with:
-          path: video
-          key: video-${{ env.SHELL_SHA }}-${{ env.HORIZON_SHA }}
-          lookup-only: true
-
-      - uses: actions/checkout@v7
-        if: steps.have.outputs.cache-hit != 'true'
-        with:
-          path: play
-          persist-credentials: false
-
-      # The recorder and the sounds it mixes live in the shell. The page comes from the build job.
-      - name: Fetch the shell
-        if: steps.have.outputs.cache-hit != 'true'
-        env:
-          SHELL_DEPLOY_KEY: ${{ secrets.SHELL_DEPLOY_KEY }}
-          HORIZON_DEPLOY_KEY: ''
-        run: |
-          bash play/keys.sh
-          git init -q world-above-3js
-          git -C world-above-3js fetch -q --depth 1 shell-repo:Dacode45/world-above-3js.git "$SHELL_SHA"
-          git -C world-above-3js checkout -q FETCH_HEAD
-          rm -rf ~/.ssh
-
-      - name: Restore this run's page
-        if: steps.have.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v6
-        with:
-          path: _site
-          key: ${{ env.PUBLISH == 'true' && 'page' || 'trial' }}-${{ github.run_id }}-${{ github.run_attempt }}
-          fail-on-cache-miss: true
-
-      - uses: actions/setup-node@v7
-        if: steps.have.outputs.cache-hit != 'true'
-        with:
-          node-version: 26
-
-      - name: Record the bot video
-        id: record
-        if: steps.have.outputs.cache-hit != 'true'
-        working-directory: world-above-3js
-        run: |
-          npm ci > "$RUNNER_TEMP/npm.log" 2>&1
-          command -v ffmpeg > /dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg; } > "$RUNNER_TEMP/apt.log" 2>&1
-          # Film the page as the build made it: without the site's banner script.
-          sed -i 's#<script src="./site.js" defer></script>##' "$GITHUB_WORKSPACE/_site/index.html"
-          mkdir -p "$GITHUB_WORKSPACE/video"
-          status=0
-          CHROME=$(command -v google-chrome) FFMPEG=ffmpeg node scripts/record-bot-run.mjs --dist "$GITHUB_WORKSPACE/_site" --out "$GITHUB_WORKSPACE/video/video.mp4" > "$RUNNER_TEMP/video.log" 2>&1 || status=$?
-          grep -E '^VIDEO (run|frames)' "$RUNNER_TEMP/video.log" | tee "$RUNNER_TEMP/video.lines" || true
-          [ $status = 0 ] || exit $status
-          jq -n --arg shell "$SHELL_SHA" --arg horizon "$HORIZON_SHA" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg run "$RUN_URL" --rawfile lines "$RUNNER_TEMP/video.lines" \
-            '{shell: $shell, horizon: $horizon, built: $at, run: $run, lines: ($lines | split("\n") | map(select(. != "")))}' > "$GITHUB_WORKSPACE/video/video.json"
-
-      - name: Keep the video
-        if: steps.record.outcome == 'success' && env.PUBLISH == 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: video
-          key: video-${{ env.SHELL_SHA }}-${{ env.HORIZON_SHA }}
-
-  deploy-video:
-    needs: [check, video]
-    if: needs.check.outputs.publish == 'true' && needs.video.outputs.recorded == 'true'
+    timeout-minutes: 5
     permissions:
-      pages: write
-      id-token: write
-    uses: ./.github/workflows/deploy.yml
-    with:
-      part: video
-      versions: ${{ needs.check.outputs.video_versions }}
+      actions: write # gh workflow run; GITHUB_TOKEN may start workflow_dispatch runs
+    steps:
+      - name: Start the video
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHELL_SHA: ${{ needs.check.outputs.shell }}
+          HORIZON_SHA: ${{ needs.check.outputs.horizon }}
+          PUBLISH: ${{ needs.check.outputs.publish }}
+          VERSIONS: ${{ needs.check.outputs.video_versions }}
+        run: |
+          gh workflow run video.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" -f site_run="$GITHUB_RUN_ID" -f site_attempt="$GITHUB_RUN_ATTEMPT" -f shell="$SHELL_SHA" -f horizon="$HORIZON_SHA" -f publish="$PUBLISH" -f versions="$VERSIONS"
+          echo "video.yml started for shell ${SHELL_SHA:0:7} horizon ${HORIZON_SHA:0:7}"

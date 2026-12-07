@@ -1,0 +1,138 @@
+# Records the course bot's run on the page a site.yml run built, then deploys the site with it (deploy.yml).
+# site.yml's start-video job starts it, so the site run ends when the page is live. The recording takes 35 to
+# 60 minutes (SwiftShader, about 0.5 s a frame). A newer video waits for the one that records, so every video
+# finishes; a newer video that waits replaces an older one that waits.
+# The sources are private. Logs print only commit hashes, VIDEO lines, step names and counts.
+# Each tool's own output goes to a file in $RUNNER_TEMP, and no step uploads those files.
+name: video
+
+on:
+  workflow_dispatch:
+    inputs:
+      site_run:
+        description: The site.yml run whose page to film
+        required: true
+      site_attempt:
+        description: Its attempt
+        required: true
+      shell:
+        description: Shell commit of that page (full sha)
+        required: true
+      horizon:
+        description: Horizon commit of that page (full sha)
+        required: true
+      publish:
+        description: true to deploy the video; false for a trial page
+        required: true
+      versions:
+        description: Two commits of this repo, one per deploy try (site.yml's check job makes them)
+        required: true
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  video:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90 # a bot that never finishes films --max-secs 240 of play: about 62 minutes
+    concurrency:
+      group: site-video-${{ inputs.publish }}
+      cancel-in-progress: false
+    outputs:
+      recorded: ${{ steps.record.outcome == 'success' }}
+    env:
+      SHELL_SHA: ${{ inputs.shell }}
+      HORIZON_SHA: ${{ inputs.horizon }}
+      PAGE: ${{ inputs.publish == 'true' && 'page' || 'trial' }}-${{ inputs.site_run }}-${{ inputs.site_attempt }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      PUBLISH: ${{ inputs.publish }}
+    steps:
+      - name: Check the inputs
+        env:
+          SITE_RUN: ${{ inputs.site_run }}
+          SITE_ATTEMPT: ${{ inputs.site_attempt }}
+          VERSIONS: ${{ inputs.versions }}
+        run: |
+          [[ $SHELL_SHA =~ ^[0-9a-f]{40}$ && $HORIZON_SHA =~ ^[0-9a-f]{40}$ ]]
+          [[ $SITE_RUN =~ ^[0-9]+$ && $SITE_ATTEMPT =~ ^[0-9]+$ && $PUBLISH =~ ^(true|false)$ ]]
+          [[ $VERSIONS =~ ^[0-9a-f]{40}\ [0-9a-f]{40}$ ]]
+          echo "page $PAGE: shell ${SHELL_SHA:0:7} horizon ${HORIZON_SHA:0:7}"
+
+      - name: Look for a video of these heads
+        id: have
+        if: env.PUBLISH == 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: video
+          key: video-${{ env.SHELL_SHA }}-${{ env.HORIZON_SHA }}
+          lookup-only: true
+
+      - uses: actions/checkout@v7
+        if: steps.have.outputs.cache-hit != 'true'
+        with:
+          path: play
+          persist-credentials: false
+
+      # The recorder and the sounds it mixes live in the shell. The page comes from the site run.
+      - name: Fetch the shell
+        if: steps.have.outputs.cache-hit != 'true'
+        env:
+          SHELL_DEPLOY_KEY: ${{ secrets.SHELL_DEPLOY_KEY }}
+          HORIZON_DEPLOY_KEY: ''
+        run: |
+          bash play/keys.sh
+          git init -q world-above-3js
+          git -C world-above-3js fetch -q --depth 1 shell-repo:Dacode45/world-above-3js.git "$SHELL_SHA"
+          git -C world-above-3js checkout -q FETCH_HEAD
+          rm -rf ~/.ssh
+
+      - name: Restore the site run's page
+        if: steps.have.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: _site
+          key: ${{ env.PAGE }}
+          fail-on-cache-miss: true
+
+      - uses: actions/setup-node@v7
+        if: steps.have.outputs.cache-hit != 'true'
+        with:
+          node-version: 26
+
+      - name: Record the bot video
+        id: record
+        if: steps.have.outputs.cache-hit != 'true'
+        working-directory: world-above-3js
+        run: |
+          npm ci > "$RUNNER_TEMP/npm.log" 2>&1
+          command -v ffmpeg > /dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg; } > "$RUNNER_TEMP/apt.log" 2>&1
+          # Film the page as the build made it: without the site's banner script.
+          sed -i 's#<script src="./site.js" defer></script>##' "$GITHUB_WORKSPACE/_site/index.html"
+          mkdir -p "$GITHUB_WORKSPACE/video"
+          status=0
+          CHROME=$(command -v google-chrome) FFMPEG=ffmpeg node scripts/record-bot-run.mjs --dist "$GITHUB_WORKSPACE/_site" --out "$GITHUB_WORKSPACE/video/video.mp4" > "$RUNNER_TEMP/video.log" 2>&1 || status=$?
+          grep -E '^VIDEO (run|frames)' "$RUNNER_TEMP/video.log" | tee "$RUNNER_TEMP/video.lines" || true
+          [ $status = 0 ] || exit $status
+          jq -n --arg shell "$SHELL_SHA" --arg horizon "$HORIZON_SHA" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg run "$RUN_URL" --rawfile lines "$RUNNER_TEMP/video.lines" \
+            '{shell: $shell, horizon: $horizon, built: $at, run: $run, lines: ($lines | split("\n") | map(select(. != "")))}' > "$GITHUB_WORKSPACE/video/video.json"
+
+      - name: Keep the video
+        if: steps.record.outcome == 'success' && env.PUBLISH == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: video
+          key: video-${{ env.SHELL_SHA }}-${{ env.HORIZON_SHA }}
+
+  deploy-video:
+    needs: video
+    if: inputs.publish == 'true' && needs.video.outputs.recorded == 'true'
+    permissions:
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/deploy.yml
+    with:
+      part: video
+      versions: ${{ inputs.versions }}

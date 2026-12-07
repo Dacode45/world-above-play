@@ -1,5 +1,5 @@
-# Deploys the newest play page with the newest bot video. site.yml calls it twice per run: after the page
-# build and after the video. Deploys take turns (concurrency below), and each one reads the newest page-
+# Deploys the newest play page with the newest bot video. site.yml calls it after the page build and
+# video.yml after the video. Deploys take turns (concurrency below), and each one reads the newest page-
 # cache and the newest video- cache when its turn comes, so a later deploy never puts an older page back.
 # status.json: the page's fields (ok, shell, horizon, good, ...) and video, the build the video shows.
 name: deploy
