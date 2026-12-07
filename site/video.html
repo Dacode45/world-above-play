@@ -26,16 +26,18 @@
     .then((r) => r.json())
     .then((s) => {
       const g = s.good;
-      document.getElementById('video').src = `video.mp4?v=${encodeURIComponent(g.built)}`;
+      const v = s.video;
+      const newer = v.shell !== g.shell || v.horizon !== g.horizon;
+      document.getElementById('video').src = `video.mp4?v=${encodeURIComponent(v.built)}`;
       document.getElementById('info').textContent = [
-        `Shell (world-above-3js): ${g.shell}`,
-        `Horizon (world-above-horizon): ${g.horizon}`,
-        `Built: ${g.built}`,
+        `Shell (world-above-3js): ${v.shell}`,
+        `Horizon (world-above-horizon): ${v.horizon}`,
+        `Recorded: ${v.built}`,
+        ...v.lines.map((l) => (l.startsWith('VIDEO run') ? `Bot run on this page, deaths and their sections: ${l}` : l)),
         '',
+        newer ? `The play page has a newer build (shell ${g.shell}, Horizon ${g.horizon}, built ${g.built}). Its video takes 35 to 60 minutes to record. The gate on that build:` : 'The gate on this build:',
         ...g.gate,
-        '',
         `Probe in node (the gate): ${g.probe}`,
-        ...g.video.map((l) => (l.startsWith('VIDEO run') ? `Bot run on this page, deaths and their sections: ${l}` : l)),
       ].join('\n');
     })
     .catch((e) => (document.getElementById('info').textContent = `No build status: ${e}`));

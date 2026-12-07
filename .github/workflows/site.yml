@@ -5,9 +5,12 @@
 #   status.json up to 10 minutes stale and ignores query strings, so the poll cannot read it from the site.
 #   The schedule is only a backstop: GitHub runs it late or not at all. The shell repo's land and
 #   guard --apply dispatch this workflow, and its npm run site says whether the live site is behind.
-# build: runs the gate, records the course bot's video and deploys. When a step fails, it deploys the
-#   last good site again with a new status.json, and site.js shows a red banner on both pages.
-#   The run fails unless the live status.json then equals the one it deployed; only then does it note the heads.
+# build: runs the gate and builds the page. When a step fails, it keeps the last good page with a new
+#   status.json, and site.js shows a red banner on both pages. A newer run's build cancels it.
+# video: records the course bot's run on that page. It takes 35 to 60 minutes (SwiftShader, about 0.5 s a
+#   frame), so the page deploys without it. A newer run's video waits for it, so every video finishes.
+# deploy-page and deploy-video (deploy.yml): deploy the newest page with the newest video, one at a time.
+#   Each fails unless the live status.json then equals the one it deployed; only then does it note the heads.
 # The sources are private. Logs print only commit hashes, GATE and VIDEO lines, step names and counts.
 # Each tool's own output goes to a file in $RUNNER_TEMP, and no step uploads those files.
 name: site
@@ -32,10 +35,6 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: site
-  cancel-in-progress: false
-
 defaults:
   run:
     shell: bash
@@ -53,7 +52,10 @@ jobs:
       build: ${{ steps.compare.outputs.build }}
       shell: ${{ steps.heads.outputs.shell }}
       horizon: ${{ steps.heads.outputs.horizon }}
-      versions: ${{ steps.versions.outputs.versions }}
+      page_versions: ${{ steps.versions.outputs.page }}
+      video_versions: ${{ steps.versions.outputs.video }}
+      # A dispatch of another branch or a sha runs every step but publishes nothing.
+      publish: ${{ github.event_name != 'workflow_dispatch' || (inputs.shell_ref == 'master' && inputs.horizon_ref == 'main') }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -105,26 +107,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tree=$(git rev-parse "$GITHUB_SHA^{tree}")
-          versions=$(for try in 1 2; do gh api "repos/$GITHUB_REPOSITORY/git/commits" -f message="site run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT, deploy try $try" -f tree="$tree" -f "parents[]=$GITHUB_SHA" --jq .sha; done | paste -sd ' ')
-          echo "versions=$versions" | tee -a "$GITHUB_OUTPUT"
+          for part in page video; do
+            versions=$(for try in 1 2; do gh api "repos/$GITHUB_REPOSITORY/git/commits" -f message="site run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT, $part deploy try $try" -f tree="$tree" -f "parents[]=$GITHUB_SHA" --jq .sha; done | paste -sd ' ')
+            echo "$part=$versions" | tee -a "$GITHUB_OUTPUT"
+          done
 
   build:
     needs: check
     if: needs.check.outputs.build == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+    timeout-minutes: 20
+    concurrency:
+      group: site-page-${{ needs.check.outputs.publish }}
+      cancel-in-progress: true # a newer run builds newer heads; the site never waits for an older build
     env:
       SHELL_SHA: ${{ needs.check.outputs.shell }}
       HORIZON_SHA: ${{ needs.check.outputs.horizon }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-      # A dispatch of another branch or a sha runs every step but publishes nothing.
-      PUBLISH: ${{ github.event_name != 'workflow_dispatch' || (inputs.shell_ref == 'master' && inputs.horizon_ref == 'main') }}
+      PUBLISH: ${{ needs.check.outputs.publish }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -196,43 +196,24 @@ jobs:
           grep -E '^(GATE |CHECK [a-z][a-z _=0-9]* (ok|FAILED)$)' "$RUNNER_TEMP/gate.log" | tee "$RUNNER_TEMP/gate.lines" || true
           exit $status
 
-      - name: Record the bot video
-        id: record
-        working-directory: world-above-3js
-        run: |
-          command -v ffmpeg > /dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg; } > "$RUNNER_TEMP/apt.log" 2>&1
-          status=0
-          CHROME=$(command -v google-chrome) FFMPEG=ffmpeg node scripts/record-bot-run.mjs --out "$RUNNER_TEMP/video.mp4" > "$RUNNER_TEMP/video.log" 2>&1 || status=$?
-          grep -E '^VIDEO (run|frames)' "$RUNNER_TEMP/video.log" | tee "$RUNNER_TEMP/video.lines" || true
-          exit $status
-
       - name: Assemble the site
         id: site
         run: |
           cp -r world-above-3js/dist _site
-          cp "$RUNNER_TEMP/video.mp4" _site/video.mp4
           cp play/site/* _site/
           sed -i 's#</head>#<script src="./site.js" defer></script></head>#' _site/index.html
           grep -q 'src="./site.js"' _site/index.html
           now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           probe=$(grep -m1 '^CORE_PROBE ' "$RUNNER_TEMP/gate.log" || true)
           jq -n --arg shell "$SHELL_SHA" --arg horizon "$HORIZON_SHA" --arg at "$now" --arg run "$RUN_URL" --arg probe "$probe" \
-            --rawfile gate "$RUNNER_TEMP/gate.lines" --rawfile video "$RUNNER_TEMP/video.lines" \
-            '($gate | split("\n") | map(select(. != ""))) as $gate | ($video | split("\n") | map(select(. != ""))) as $video
+            --rawfile gate "$RUNNER_TEMP/gate.lines" \
+            '($gate | split("\n") | map(select(. != ""))) as $gate
              | {ok: true, at: $at, shell: $shell, horizon: $horizon, run: $run,
-                good: {shell: $shell, horizon: $horizon, built: $at, run: $run, gate: $gate, probe: $probe, video: $video}}' > _site/status.json
-          (cd _site && find . -type f | sed 's#^\./##' | grep -vxE 'status.json|files.txt' | sort > files.txt)
+                good: {shell: $shell, horizon: $horizon, built: $at, run: $run, gate: $gate, probe: $probe}}' > _site/status.json
           bash play/leaks.sh _site
-          echo "site files=$(wc -l < _site/files.txt) bytes=$(du -sb _site | cut -f1) video bytes=$(stat -c %s _site/video.mp4)"
+          echo "page files=$(find _site -type f | wc -l) bytes=$(du -sb _site | cut -f1)"
 
-      - name: Keep this site for a later failure
-        if: env.PUBLISH == 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: _site
-          key: site-${{ github.run_id }}-${{ github.run_attempt }}
-
-      # A failed step leaves the last good site up, with a new status.json: the newest site- cache, or the
+      # A failed step leaves the last good page up, with a new status.json: the newest page- cache, or the
       # live site when the cache has none (Actions drops a cache after 7 days unused). A cache belongs to
       # its path, so the restore uses _site too.
       - name: Clear the failed site
@@ -243,18 +224,18 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: _site
-          key: site-none
-          restore-keys: site-
+          key: page-none
+          restore-keys: page-
 
       - name: Keep the last good site
         id: keep
         if: failure()
         env:
-          OUTCOMES: fetch=${{ steps.fetch.outcome }} graphics=${{ steps.lfs.outcome }} npm-ci=${{ steps.npm.outcome }} gate=${{ steps.gate.outcome }} video=${{ steps.record.outcome }} site=${{ steps.site.outcome }}
+          OUTCOMES: fetch=${{ steps.fetch.outcome }} graphics=${{ steps.lfs.outcome }} npm-ci=${{ steps.npm.outcome }} gate=${{ steps.gate.outcome }} site=${{ steps.site.outcome }}
         run: |
           step=$(tr ' ' '\n' <<< "$OUTCOMES" | grep -m1 '=failure$' | cut -d= -f1 || true)
           step=${step:-setup}
-          if [ ! -f _site/files.txt ]; then
+          if [ ! -f _site/status.json ]; then
             rm -rf _site && mkdir _site
             curl -fsS "$SITE/status.json" -o _site/status.json
             curl -fsS "$SITE/files.txt" -o _site/files.txt
@@ -267,77 +248,119 @@ jobs:
             _site/status.json > "$RUNNER_TEMP/status.json"
           mv "$RUNNER_TEMP/status.json" _site/status.json
           bash play/leaks.sh _site
-          echo "failed step: $step; kept the last good site, files=$(wc -l < _site/files.txt)"
+          echo "failed step: $step; kept the last good page, files=$(find _site -type f | wc -l)"
 
-      # The tar that actions/upload-pages-artifact runs lists every file in the log, so pack it quietly here.
-      - name: Pack the site
-        id: pack
+      # The deploy jobs read the newest page- cache. A trial (PUBLISH false) keeps its page apart, for its video.
+      - name: Keep the page
         if: ${{ !cancelled() && (steps.site.outcome == 'success' || steps.keep.outcome == 'success') }}
-        run: tar --dereference --hard-dereference -C _site -cf "$RUNNER_TEMP/artifact.tar" --exclude='.[^/]*' .
+        uses: actions/cache/save@v6
+        with:
+          path: _site
+          key: ${{ env.PUBLISH == 'true' && 'page' || 'trial' }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Report what it would publish
-        if: ${{ !cancelled() && steps.pack.outcome == 'success' && env.PUBLISH != 'true' }}
-        run: echo "publishes nothing; would publish files=$(wc -l < _site/files.txt) banner=$(jq -r 'if .ok then "none" else "red" end' _site/status.json)"
+        if: ${{ !cancelled() && env.PUBLISH != 'true' && (steps.site.outcome == 'success' || steps.keep.outcome == 'success') }}
+        run: echo "publishes nothing; would publish files=$(find _site -type f | wc -l) banner=$(jq -r 'if .ok then "none" else "red" end' _site/status.json)"
 
-      - uses: actions/upload-artifact@v7
-        id: upload
-        if: ${{ !cancelled() && steps.pack.outcome == 'success' && env.PUBLISH == 'true' }}
+  deploy-page:
+    needs: [check, build]
+    if: ${{ always() && needs.check.outputs.publish == 'true' && (needs.build.result == 'success' || needs.build.result == 'failure') }}
+    permissions:
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/deploy.yml
+    with:
+      part: page
+      versions: ${{ needs.check.outputs.page_versions }}
+
+  video:
+    needs: [check, build]
+    if: needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90 # a bot that never finishes films --max-secs 240 of play: about 62 minutes
+    concurrency:
+      group: site-video-${{ needs.check.outputs.publish }}
+      cancel-in-progress: false # a newer video that waits replaces an older one that waits
+    outputs:
+      recorded: ${{ steps.record.outcome == 'success' }}
+    env:
+      SHELL_SHA: ${{ needs.check.outputs.shell }}
+      HORIZON_SHA: ${{ needs.check.outputs.horizon }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      PUBLISH: ${{ needs.check.outputs.publish }}
+    steps:
+      - name: Look for a video of these heads
+        id: have
+        if: env.PUBLISH == 'true'
+        uses: actions/cache/restore@v6
         with:
-          name: github-pages
-          path: ${{ runner.temp }}/artifact.tar
-          retention-days: 1
-          if-no-files-found: error
-          overwrite: true # a re-run replaces the first attempt's artifact
+          path: video
+          key: video-${{ env.SHELL_SHA }}-${{ env.HORIZON_SHA }}
+          lookup-only: true
 
-      # actions/deploy-pages uses this repo's commit as the version, so each try here uses one of the check
-      # job's versions instead. Pages sometimes answers "deployment_failed" with no reason (2 of the first 6
-      # deploys); the same artifact deployed on a later try.
-      - name: Deploy
-        id: deploy
-        if: ${{ !cancelled() && steps.pack.outcome == 'success' && env.PUBLISH == 'true' }}
+      - uses: actions/checkout@v7
+        if: steps.have.outputs.cache-hit != 'true'
+        with:
+          path: play
+          persist-credentials: false
+
+      # The recorder and the sounds it mixes live in the shell. The page comes from the build job.
+      - name: Fetch the shell
+        if: steps.have.outputs.cache-hit != 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT: ${{ steps.upload.outputs.artifact-id }}
-          VERSIONS: ${{ needs.check.outputs.versions }}
+          SHELL_DEPLOY_KEY: ${{ secrets.SHELL_DEPLOY_KEY }}
+          HORIZON_DEPLOY_KEY: ''
         run: |
-          for try in 1 2; do
-            [ $try = 1 ] || sleep 60
-            oidc=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -r .value)
-            echo "::add-mask::$oidc"
-            version=$(cut -d' ' -f$try <<< "$VERSIONS")
-            id=$(gh api "repos/$GITHUB_REPOSITORY/pages/deployments" -F artifact_id="$ARTIFACT" -f pages_build_version="$version" -f oidc_token="$oidc" --jq .id) || continue
-            echo "try $try: Pages deployment $id"
-            for i in $(seq 120); do
-              sleep 5
-              status=$(gh api "repos/$GITHUB_REPOSITORY/pages/deployments/$id" --jq .status) || status=unknown
-              case $status in
-                succeed) echo "page_url=$SITE/" >> "$GITHUB_OUTPUT"; echo "Pages reported success"; exit 0 ;;
-                deployment_failed | deployment_content_failed | deployment_cancelled | deployment_lost) break ;;
-              esac
-            done
-            echo "try $try: $status"
-          done
-          exit 1
+          bash play/keys.sh
+          git init -q world-above-3js
+          git -C world-above-3js fetch -q --depth 1 shell-repo:Dacode45/world-above-3js.git "$SHELL_SHA"
+          git -C world-above-3js checkout -q FETCH_HEAD
+          rm -rf ~/.ssh
 
-      # Pages has reported success for a site it never served, so read the live status.json. The CDN ignores
-      # query strings and keeps a copy up to 10 minutes, so wait up to 12.
-      - name: Check the live site
-        id: live
-        if: ${{ !cancelled() && steps.deploy.outcome == 'success' }}
-        run: |
-          for i in $(seq 24); do
-            curl -fsS --max-time 20 "$SITE/status.json" -o "$RUNNER_TEMP/live.json" && cmp -s "$RUNNER_TEMP/live.json" _site/status.json && { echo "the live site has this run's status.json: shell ${SHELL_SHA::7} horizon ${HORIZON_SHA::7}"; exit 0; }
-            sleep 30
-          done
-          echo "::error::the live site does not serve this run's build. Live status.json: $(jq -r '"shell \(.shell[0:7]) horizon \(.horizon[0:7]) at \(.at)"' "$RUNNER_TEMP/live.json"). This run: shell ${SHELL_SHA::7} horizon ${HORIZON_SHA::7}"
-          exit 1
-
-      - name: Note the deployed heads
-        if: ${{ !cancelled() && steps.live.outcome == 'success' }}
-        run: mkdir -p deployed && echo "$SHELL_SHA $HORIZON_SHA" > deployed/heads
-
-      - uses: actions/cache/save@v6
-        if: ${{ !cancelled() && steps.live.outcome == 'success' }}
+      - name: Restore this run's page
+        if: steps.have.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v6
         with:
-          path: deployed
-          key: deployed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: _site
+          key: ${{ env.PUBLISH == 'true' && 'page' || 'trial' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+
+      - uses: actions/setup-node@v7
+        if: steps.have.outputs.cache-hit != 'true'
+        with:
+          node-version: 26
+
+      - name: Record the bot video
+        id: record
+        if: steps.have.outputs.cache-hit != 'true'
+        working-directory: world-above-3js
+        run: |
+          npm ci > "$RUNNER_TEMP/npm.log" 2>&1
+          command -v ffmpeg > /dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg; } > "$RUNNER_TEMP/apt.log" 2>&1
+          # Film the page as the build made it: without the site's banner script.
+          sed -i 's#<script src="./site.js" defer></script>##' "$GITHUB_WORKSPACE/_site/index.html"
+          mkdir -p "$GITHUB_WORKSPACE/video"
+          status=0
+          CHROME=$(command -v google-chrome) FFMPEG=ffmpeg node scripts/record-bot-run.mjs --dist "$GITHUB_WORKSPACE/_site" --out "$GITHUB_WORKSPACE/video/video.mp4" > "$RUNNER_TEMP/video.log" 2>&1 || status=$?
+          grep -E '^VIDEO (run|frames)' "$RUNNER_TEMP/video.log" | tee "$RUNNER_TEMP/video.lines" || true
+          [ $status = 0 ] || exit $status
+          jq -n --arg shell "$SHELL_SHA" --arg horizon "$HORIZON_SHA" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg run "$RUN_URL" --rawfile lines "$RUNNER_TEMP/video.lines" \
+            '{shell: $shell, horizon: $horizon, built: $at, run: $run, lines: ($lines | split("\n") | map(select(. != "")))}' > "$GITHUB_WORKSPACE/video/video.json"
+
+      - name: Keep the video
+        if: steps.record.outcome == 'success' && env.PUBLISH == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: video
+          key: video-${{ env.SHELL_SHA }}-${{ env.HORIZON_SHA }}
+
+  deploy-video:
+    needs: [check, video]
+    if: needs.check.outputs.publish == 'true' && needs.video.outputs.recorded == 'true'
+    permissions:
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/deploy.yml
+    with:
+      part: video
+      versions: ${{ needs.check.outputs.video_versions }}

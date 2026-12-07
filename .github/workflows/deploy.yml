@@ -1,0 +1,140 @@
+# Deploys the newest play page with the newest bot video. site.yml calls it twice per run: after the page
+# build and after the video. Deploys take turns (concurrency below), and each one reads the newest page-
+# cache and the newest video- cache when its turn comes, so a later deploy never puts an older page back.
+# status.json: the page's fields (ok, shell, horizon, good, ...) and video, the build the video shows.
+name: deploy
+
+on:
+  workflow_call:
+    inputs:
+      part:
+        description: page or video, for names in this run
+        type: string
+        required: true
+      versions:
+        description: Two commits of this repo, one per deploy try
+        type: string
+        required: true
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  SITE: https://dacode45.github.io/world-above-play
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: site-deploy
+      cancel-in-progress: false # a newer deploy that waits replaces an older one that waits
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: play
+          persist-credentials: false
+
+      - name: Restore the newest page
+        uses: actions/cache/restore@v6
+        with:
+          path: _site
+          key: page-none
+          restore-keys: page-
+          fail-on-cache-miss: true
+
+      - name: Restore the newest video
+        id: video
+        uses: actions/cache/restore@v6
+        with:
+          path: video
+          key: video-none
+          restore-keys: video-
+
+      - name: Add the video
+        run: |
+          # The first deploy after the page and the video split has no video- cache: keep the live video.
+          if [ ! -f video/video.json ]; then
+            mkdir -p video
+            curl -fsS "$SITE/video.mp4" -o video/video.mp4
+            curl -fsS "$SITE/status.json" | jq '.video // (.good | {shell, horizon, built, run, lines: .video})' > video/video.json
+          fi
+          cp video/video.mp4 _site/video.mp4
+          cp play/site/* _site/ # this repo's newest banner and video page
+          jq --slurpfile video video/video.json '.video = $video[0]' _site/status.json > "$RUNNER_TEMP/status.json"
+          mv "$RUNNER_TEMP/status.json" _site/status.json
+          (cd _site && find . -type f | sed 's#^\./##' | grep -vxE 'status.json|files.txt' | sort > files.txt)
+          bash play/leaks.sh _site
+          jq -r '"page shell \(.shell[0:7]) horizon \(.horizon[0:7]) ok=\(.ok); video shell \(.video.shell[0:7]) horizon \(.video.horizon[0:7])"' _site/status.json
+
+      # The tar that actions/upload-pages-artifact runs lists every file in the log, so pack it quietly here.
+      - name: Pack the site
+        run: tar --dereference --hard-dereference -C _site -cf "$RUNNER_TEMP/artifact.tar" --exclude='.[^/]*' .
+
+      - uses: actions/upload-artifact@v7
+        id: upload
+        with:
+          name: github-pages-${{ inputs.part }}
+          path: ${{ runner.temp }}/artifact.tar
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true # a re-run replaces the first attempt's artifact
+
+      # actions/deploy-pages uses this repo's commit as the version, so each try here uses one of the check
+      # job's versions instead. Pages sometimes answers "deployment_failed" with no reason (2 of the first 6
+      # deploys); the same artifact deployed on a later try.
+      - name: Deploy
+        id: deploy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ steps.upload.outputs.artifact-id }}
+          VERSIONS: ${{ inputs.versions }}
+        run: |
+          for try in 1 2; do
+            [ $try = 1 ] || sleep 60
+            oidc=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -r .value)
+            echo "::add-mask::$oidc"
+            version=$(cut -d' ' -f$try <<< "$VERSIONS")
+            id=$(gh api "repos/$GITHUB_REPOSITORY/pages/deployments" -F artifact_id="$ARTIFACT" -f pages_build_version="$version" -f oidc_token="$oidc" --jq .id) || continue
+            echo "try $try: Pages deployment $id"
+            for i in $(seq 120); do
+              sleep 5
+              status=$(gh api "repos/$GITHUB_REPOSITORY/pages/deployments/$id" --jq .status) || status=unknown
+              case $status in
+                succeed) echo "page_url=$SITE/" >> "$GITHUB_OUTPUT"; echo "Pages reported success"; exit 0 ;;
+                deployment_failed | deployment_content_failed | deployment_cancelled | deployment_lost) break ;;
+              esac
+            done
+            echo "try $try: $status"
+          done
+          exit 1
+
+      # Pages has reported success for a site it never served, so read the live status.json. The CDN ignores
+      # query strings and keeps a copy up to 10 minutes, so wait up to 12.
+      - name: Check the live site
+        id: live
+        run: |
+          for i in $(seq 24); do
+            curl -fsS --max-time 20 "$SITE/status.json" -o "$RUNNER_TEMP/live.json" && cmp -s "$RUNNER_TEMP/live.json" _site/status.json && { echo "the live site has this deploy's status.json"; exit 0; }
+            sleep 30
+          done
+          echo "::error::the live site does not serve this deploy. Live status.json: $(jq -r '"shell \(.shell[0:7]) horizon \(.horizon[0:7]) at \(.at)"' "$RUNNER_TEMP/live.json")"
+          exit 1
+
+      # The heads of the page build this deploy served, failed or not: check stops when they are the latest.
+      - name: Note the deployed heads
+        run: mkdir -p deployed && jq -r '"\(.shell) \(.horizon)"' _site/status.json > deployed/heads
+
+      - uses: actions/cache/save@v6
+        with:
+          path: deployed
+          key: deployed-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.part }}
