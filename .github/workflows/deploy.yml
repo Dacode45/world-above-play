@@ -68,7 +68,7 @@ jobs:
             curl -fsS "$SITE/video.mp4" -o video/video.mp4
             curl -fsS "$SITE/status.json" | jq '.video // (.good | {shell, horizon, built, run, lines: .video})' > video/video.json
           fi
-          cp video/video.mp4 _site/video.mp4
+          cp video/*.mp4 _site/ # video.mp4, and video-360p.mp4 from newer video.yml runs
           cp play/site/* _site/ # this repo's newest banner and video page
           jq --slurpfile video video/video.json '.video = $video[0]' _site/status.json > "$RUNNER_TEMP/status.json"
           mv "$RUNNER_TEMP/status.json" _site/status.json

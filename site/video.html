@@ -9,7 +9,7 @@
   body { margin: 0; background: #111; color: #eee; font: 14px/1.5 system-ui, sans-serif; }
   main { max-width: 900px; margin: 0 auto; padding: 12px; }
   a { color: #8cf; }
-  video { display: block; width: 100%; aspect-ratio: 844 / 390; background: #000; }
+  video { display: block; width: 100%; background: #000; }
   pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 ui-monospace, monospace; }
 </style>
 <script src="./site.js" defer></script>
@@ -19,6 +19,8 @@
   <p><a href="./">Play the game</a></p>
   <p>The course bot plays the whole course on the build below. The page clock steps 1/30 s per frame, so the video is smooth on any machine.</p>
   <video id="video" controls playsinline muted preload="metadata"></video>
+  <div id="download"></div>
+  <p>Direct links, always to the newest video: <a href="video.mp4">https://dacode45.github.io/world-above-play/video.mp4</a> (full size) and <a href="video-360p.mp4">https://dacode45.github.io/world-above-play/video-360p.mp4</a> (360p).</p>
   <pre id="info">Loading the build status...</pre>
 </main>
 <script>

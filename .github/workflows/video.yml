@@ -113,11 +113,18 @@ jobs:
           sed -i 's#<script src="./site.js" defer></script>##' "$GITHUB_WORKSPACE/_site/index.html"
           mkdir -p "$GITHUB_WORKSPACE/video"
           status=0
-          CHROME=$(command -v google-chrome) FFMPEG=ffmpeg node scripts/record-bot-run.mjs --dist "$GITHUB_WORKSPACE/_site" --out "$GITHUB_WORKSPACE/video/video.mp4" > "$RUNNER_TEMP/video.log" 2>&1 || status=$?
+          CHROME=$(command -v google-chrome) FFMPEG=ffmpeg node scripts/record-bot-run.mjs --dist "$GITHUB_WORKSPACE/_site" --out "$GITHUB_WORKSPACE/video/video.mp4" --size 1280x720 --max-mb 50 > "$RUNNER_TEMP/video.log" 2>&1 || status=$?
           grep -E '^VIDEO (run|frames)' "$RUNNER_TEMP/video.log" | tee "$RUNNER_TEMP/video.lines" || true
           [ $status = 0 ] || exit $status
-          jq -n --arg shell "$SHELL_SHA" --arg horizon "$HORIZON_SHA" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg run "$RUN_URL" --rawfile lines "$RUNNER_TEMP/video.lines" \
-            '{shell: $shell, horizon: $horizon, built: $at, run: $run, lines: ($lines | split("\n") | map(select(. != "")))}' > "$GITHUB_WORKSPACE/video/video.json"
+          cd "$GITHUB_WORKSPACE/video"
+          # A 360p copy for slow links; min() never scales a smaller video up.
+          ffmpeg -y -loglevel error -i video.mp4 -vf "scale=-2:'min(360,ih)'" -c:v libx264 -preset veryfast -crf 26 -c:a copy -movflags +faststart video-360p.mp4
+          for f in video.mp4 video-360p.mp4; do
+            ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of json "$f" | jq -c --arg file "$f" --argjson bytes "$(stat -c %s "$f")" '.streams[0] + {file: $file, bytes: $bytes}'
+          done | jq -s . > "$RUNNER_TEMP/files.json"
+          jq -r '.[] | "VIDEO file \(.file) \(.width)x\(.height) bytes=\(.bytes)"' "$RUNNER_TEMP/files.json"
+          jq -n --arg shell "$SHELL_SHA" --arg horizon "$HORIZON_SHA" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg run "$RUN_URL" --rawfile lines "$RUNNER_TEMP/video.lines" --slurpfile files "$RUNNER_TEMP/files.json" \
+            '{shell: $shell, horizon: $horizon, built: $at, run: $run, files: $files[0], lines: ($lines | split("\n") | map(select(. != "")))}' > video.json
 
       - name: Keep the video
         if: steps.record.outcome == 'success' && env.PUBLISH == 'true'
