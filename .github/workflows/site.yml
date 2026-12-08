@@ -9,7 +9,7 @@
 #   status.json, and site.js shows a red banner on both pages. A newer run's build cancels it.
 # deploy-page (deploy.yml): deploys the newest page with the newest video. It fails unless the live
 #   status.json then equals the one it deployed; only then does it note the heads. This run ends here.
-# start-video: starts video.yml, which records the course bot's run on that page (35 to 60 minutes) and
+# start-video: starts video.yml, which records the course bot's run on that page (up to about 1 hour 45 minutes at 1280x720) and
 #   deploys again with it. Its run is apart from this one, so this run's result says whether the page is live.
 # The sources are private. Logs print only commit hashes, GATE and VIDEO lines, step names and counts.
 # Each tool's own output goes to a file in $RUNNER_TEMP, and no step uploads those files.

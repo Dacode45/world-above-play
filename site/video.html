@@ -37,7 +37,7 @@
         `Recorded: ${v.built}`,
         ...v.lines.map((l) => (l.startsWith('VIDEO run') ? `Bot run on this page, deaths and their sections: ${l}` : l)),
         '',
-        newer ? `The play page has a newer build (shell ${g.shell}, Horizon ${g.horizon}, built ${g.built}). Its video takes 35 to 60 minutes to record. The gate on that build:` : 'The gate on this build:',
+        newer ? `The play page has a newer build (shell ${g.shell}, Horizon ${g.horizon}, built ${g.built}). Its video takes about 1 hour 45 minutes to record. The gate on that build:` : 'The gate on this build:',
         ...g.gate,
         `Probe in node (the gate): ${g.probe}`,
       ].join('\n');

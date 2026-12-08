@@ -2,7 +2,7 @@
 // page's stamp, next to Report, and shows a red banner on both pages when the newest build failed.
 // On both pages it adds the video's download links and says which build the video shows and whether the
 // game page runs that build (status.json: good is the game's build, video the video's).
-const VIDEO_MINUTES = 75; // video.yml at 1280x720: from the page deploy to the video deploy, about this long
+const VIDEO_MINUTES = 110; // video.yml at 1280x720 (about 1.1 s a frame): from the page deploy to the video deploy
 const short = (sha) => (sha ?? '?').slice(0, 7);
 const when = (t) => new Date(t).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
 

@@ -1,6 +1,6 @@
 # Records the course bot's run on the page a site.yml run built, then deploys the site with it (deploy.yml).
-# site.yml's start-video job starts it, so the site run ends when the page is live. The recording takes 35 to
-# 60 minutes (SwiftShader, about 0.5 s a frame). A newer video waits for the one that records, so every video
+# site.yml's start-video job starts it, so the site run ends when the page is live. The recording takes about
+# 1 hour 45 minutes at 1280x720 (SwiftShader, about 1.1 s a frame; 844x390 took about 0.5 s). A newer video waits for the one that records, so every video
 # finishes; a newer video that waits replaces an older one that waits.
 # The sources are private. Logs print only commit hashes, VIDEO lines, step names and counts.
 # Each tool's own output goes to a file in $RUNNER_TEMP, and no step uploads those files.
@@ -37,7 +37,7 @@ defaults:
 jobs:
   video:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90 # a bot that never finishes films --max-secs 240 of play: about 62 minutes
+    timeout-minutes: 180 # 1280x720 at about 1.1 s a frame: a full run about 105 minutes; a bot that never finishes (--max-secs 240) about 165
     concurrency:
       group: site-video-${{ inputs.publish }}
       cancel-in-progress: false
