@@ -193,7 +193,7 @@ jobs:
           status=0
           npm run gate > "$RUNNER_TEMP/gate.log" 2>&1 || status=$?
           # GATE lines, and check:horizon's summary line for each part: lower-case words, counts, ok or FAILED.
-          grep -E '^(GATE |CHECK [a-z][a-z _=0-9]* (ok|FAILED)$)' "$RUNNER_TEMP/gate.log" | tee "$RUNNER_TEMP/gate.lines" || true
+          grep -E '^(GATE |CHECK [a-z][a-z0-9 _=-]* (ok|FAILED)$)' "$RUNNER_TEMP/gate.log" | tee "$RUNNER_TEMP/gate.lines" || true
           exit $status
 
       - name: Assemble the site
